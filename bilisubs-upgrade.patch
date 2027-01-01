@@ -1,0 +1,832 @@
+From d36d0498e5747d755e577548934e751e2a62bbdb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 03:03:46 +0000
+Subject: [PATCH] Add broadcast audio capture, VAD controls, LLM translation,
+ steadier captions
+
+---
+ BiliSubs/AudioController.swift    |   1 +
+ BiliSubs/BroadcastReceiver.swift  |  77 +++++++++++++++++++
+ BiliSubs/CaptionCoordinator.swift | 107 +++++++++++++++++++++++++-
+ BiliSubs/ContentView.swift        |  11 ++-
+ BiliSubs/LLMTranslator.swift      | 107 ++++++++++++++++++++++++++
+ BiliSubs/Polisher.swift           |   3 +-
+ BiliSubs/SampleStore.swift        |  36 +++++++--
+ BiliSubs/SettingsView.swift       |  59 +++++++++++++++
+ BiliSubs/SpeechEngine.swift       |   2 +-
+ BiliSubs/VideoRenderer.swift      |  10 ++-
+ Broadcast/SampleHandler.swift     | 122 ++++++++++++++++++++++++++++++
+ project.yml                       |  21 +++++
+ 12 files changed, 537 insertions(+), 19 deletions(-)
+ create mode 100644 BiliSubs/BroadcastReceiver.swift
+ create mode 100644 BiliSubs/LLMTranslator.swift
+ create mode 100644 BiliSubs/SettingsView.swift
+ create mode 100644 Broadcast/SampleHandler.swift
+
+diff --git a/BiliSubs/AudioController.swift b/BiliSubs/AudioController.swift
+index bf077df..0996b00 100644
+--- a/BiliSubs/AudioController.swift
++++ b/BiliSubs/AudioController.swift
+@@ -26,6 +26,7 @@ final class AudioController {
+         try session.setCategory(.playAndRecord, mode: .measurement,
+                                 options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+         try session.setActive(true)
++        if session.isInputGainSettable { try? session.setInputGain(1) }
+         try startEngine(store: store)
+     }
+ 
+diff --git a/BiliSubs/BroadcastReceiver.swift b/BiliSubs/BroadcastReceiver.swift
+new file mode 100644
+index 0000000..0cf972f
+--- /dev/null
++++ b/BiliSubs/BroadcastReceiver.swift
+@@ -0,0 +1,77 @@
++import Network
++import ReplayKit
++import SwiftUI
++
++enum CaptureSource: String, CaseIterable, Identifiable {
++    case microphone = "iPad Microphone"
++    case broadcast = "App audio (broadcast)"
++    var id: String { rawValue }
++}
++
++/// Receives the broadcast extension's audio on 127.0.0.1.
++final class BroadcastReceiver: @unchecked Sendable {
++    private let queue = DispatchQueue(label: "bilisubs.receive")
++    private var listener: NWListener?
++    private var connection: NWConnection?
++    private var store: SampleStore?
++    private var carry = Data()
++
++    func start(into store: SampleStore) throws {
++        queue.sync { self.store = store }
++        if let listener {
++            if case .failed = listener.state { listener.cancel() } else { return }
++        }
++        let parameters = NWParameters.tcp
++        parameters.allowLocalEndpointReuse = true
++        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: 47213)
++        let new = try NWListener(using: parameters)
++        new.newConnectionHandler = { [weak self] incoming in
++            guard let self else { return }
++            self.connection?.cancel()
++            self.connection = incoming
++            self.carry = Data()
++            incoming.start(queue: self.queue)
++            self.receive(incoming)
++        }
++        new.start(queue: queue)
++        listener = new
++    }
++
++    func stop() {
++        listener?.cancel()
++        listener = nil
++        queue.sync { connection?.cancel(); connection = nil; store = nil }
++    }
++
++    private func receive(_ connection: NWConnection) {
++        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, error in
++            guard let self else { return }
++            if let data {
++                self.carry.append(data)
++                let usable = self.carry.count / 4 * 4
++                let samples = self.carry.prefix(usable).withUnsafeBytes { raw in
++                    (0..<usable / 4).map { raw.loadUnaligned(fromByteOffset: $0 * 4, as: Float.self) }
++                }
++                self.carry = Data(self.carry.dropFirst(usable))
++                self.store?.append(samples)
++            }
++            if !done, error == nil { self.receive(connection) }
++        }
++    }
++}
++
++/// The system button that starts the broadcast.
++struct BroadcastPicker: UIViewRepresentable {
++    func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
++        let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
++        // Sideloading tools rename bundle IDs, so read the real one from the app.
++        if let plugins = Bundle.main.builtInPlugInsURL,
++           let urls = try? FileManager.default.contentsOfDirectory(at: plugins, includingPropertiesForKeys: nil) {
++            picker.preferredExtension = urls.compactMap { Bundle(url: $0)?.bundleIdentifier }.first
++        }
++        picker.showsMicrophoneButton = false
++        return picker
++    }
++
++    func updateUIView(_ view: RPSystemBroadcastPickerView, context: Context) {}
++}
+diff --git a/BiliSubs/CaptionCoordinator.swift b/BiliSubs/CaptionCoordinator.swift
+index 5f58068..7398602 100644
+--- a/BiliSubs/CaptionCoordinator.swift
++++ b/BiliSubs/CaptionCoordinator.swift
+@@ -18,6 +18,17 @@ final class CaptionCoordinator: ObservableObject {
+     /// Used only before iOS 26, where a session must come from `.translationTask`.
+     @Published private(set) var viewConfiguration: TranslationSession.Configuration? = nil
+ 
++    @Published var captureSource: CaptureSource { didSet {
++        UserDefaults.standard.set(captureSource.rawValue, forKey: "capture")
++        if isListening { startListening() }
++    } }
++
++    private let receiver = BroadcastReceiver()
++    private var llmFinals: [TranslationJob] = []
++    private var llmWorkers: [String: Task<Void, Never>] = [:]
++    private var llmPartial: (key: String, task: Task<Void, Never>)?
++    private var llmPending: TranslationJob?
++
+     let renderer: CaptionRenderer
+     let pip: PiPController
+ 
+@@ -51,6 +62,7 @@ final class CaptionCoordinator: ObservableObject {
+         naturalPhrasing = defaults.bool(forKey: "natural")
+         targetID = defaults.string(forKey: "target") ?? "en-US"
+         mode = DisplayMode(rawValue: defaults.string(forKey: "mode") ?? "") ?? .bilingual
++        captureSource = CaptureSource(rawValue: defaults.string(forKey: "capture") ?? "") ?? .microphone
+         history = HistoryStore.load()
+         let renderer = CaptionRenderer()
+         self.renderer = renderer
+@@ -144,8 +156,16 @@ final class CaptionCoordinator: ObservableObject {
+         stopTranscriber()
+         guard let speech else { return }
+         let transcriber = StreamingTranscriber()
++        tune(transcriber.store)
+         do {
+-            try audio.startMicrophone(into: transcriber.store)
++            if captureSource == .microphone {
++                receiver.stop()
++                try audio.startMicrophone(into: transcriber.store)
++            } else {
++                // Silent playback keeps the app running while the extension sends audio.
++                try audio.startKeepAlive()
++                try receiver.start(into: transcriber.store)
++            }
+         } catch {
+             isListening = false
+             notice = error.localizedDescription
+@@ -187,6 +207,7 @@ final class CaptionCoordinator: ObservableObject {
+ 
+     private func pause() {
+         audio.stop()
++        receiver.stop()
+         stopTranscriber()
+         isListening = false
+         // Keeps the app alive so a PiP window stays up while paused.
+@@ -242,6 +263,8 @@ final class CaptionCoordinator: ObservableObject {
+         let outdated = job.source != translationID(for: sourceID) || job.target != targetID
+         if sameLanguage || outdated {
+             complete(job, translated: "", error: nil)
++        } else if LLMSettings.current.isReady {
++            enqueueLLM(job)
+         } else if segment.isFinal {
+             if partialJob?.key == job.key { partialJob = nil }
+             if partialWork?.key == job.key { partialWork?.task.cancel() }
+@@ -253,6 +276,75 @@ final class CaptionCoordinator: ObservableObject {
+         redraw()
+     }
+ 
++    // MARK: - LLM translation
++
++    private func enqueueLLM(_ job: TranslationJob) {
++        if job.segment.isFinal {
++            llmPending = nil
++            if llmPartial?.key == job.key { llmPartial?.task.cancel() }
++            llmFinals.append(job)
++            // Too far behind: the oldest goes to Apple's translator.
++            if llmFinals.count > 3 { finalJobs.append(llmFinals.removeFirst()) }
++            startLLMFinals()
++        } else {
++            // One interim request at a time. The newest text waits, so requests finish.
++            llmPending = job
++            startLLMPartial()
++        }
++    }
++
++    private func startLLMPartial() {
++        guard llmPartial == nil, let job = llmPending else { return }
++        llmPending = nil
++        let context = recentContext(before: job.key)
++        let task = Task {
++            let text = try? await LLMTranslator.translate(
++                job.segment.text, context: context, settings: .current)
++            if let text, !Task.isCancelled, !finished.contains(job.key) { show(text, for: job.key) }
++            llmPartial = nil
++            startLLMPartial()
++        }
++        llmPartial = (job.key, task)
++    }
++
++    private func startLLMFinals() {
++        while llmWorkers.count < 2, !llmFinals.isEmpty {
++            let job = llmFinals.removeFirst()
++            let context = recentContext(before: job.key)
++            llmWorkers[job.key] = Task {
++                do {
++                    let text = try await LLMTranslator.translate(
++                        job.segment.text, context: context, settings: .current)
++                    complete(job, translated: text, error: nil, fromLLM: true)
++                } catch {
++                    if !Task.isCancelled {
++                        notice = "LLM: \(error.localizedDescription) Using Apple translation."
++                    }
++                    finalJobs.append(job)
++                }
++                llmWorkers[job.key] = nil
++                startLLMFinals()
++            }
++        }
++    }
++
++    private func recentContext(before key: String) -> [(String, String)] {
++        lines.prefix { $0.id != key }.suffix(4).map { ($0.original, $0.translation) }
++    }
++
++    // MARK: - Tuning
++
++    private func tune(_ store: SampleStore) {
++        let defaults = UserDefaults.standard
++        let gain = defaults.object(forKey: "gain") as? Double ?? 2
++        store.tune(gain: captureSource == .microphone ? Float(gain) : 1,
++                   sensitivity: Float(defaults.object(forKey: "sensitivity") as? Double ?? 0.6))
++    }
++
++    func applyTuning() { if let store = transcriber?.store { tune(store) } }
++
++    var meter: (level: Float, threshold: Float) { transcriber?.store.meter ?? (0, 0) }
++
+     // MARK: - Translation
+ 
+     private func translationID(for speechID: String) -> String {
+@@ -331,7 +423,8 @@ final class CaptionCoordinator: ObservableObject {
+         return partialJob
+     }
+ 
+-    private func complete(_ job: TranslationJob, translated: String, error: String?) {
++    private func complete(_ job: TranslationJob, translated: String, error: String?,
++                          fromLLM: Bool = false) {
+         // A partial that finishes after its final is stale.
+         if !job.segment.isFinal, finished.contains(job.key) { return }
+         if let error { notice = "Translation: \(error). Try Download Languages." }
+@@ -344,7 +437,7 @@ final class CaptionCoordinator: ObservableObject {
+         history = Array(history.suffix(2000))
+         HistoryStore.save(history)
+ 
+-        if naturalPhrasing, !translated.isEmpty, job.source.hasPrefix("zh"), job.target.hasPrefix("en") {
++        if naturalPhrasing, !fromLLM, !translated.isEmpty, job.source.hasPrefix("zh"), job.target.hasPrefix("en") {
+             pendingPolish = (job, translated)    // replaces any older request still waiting
+             polishNext()
+         }
+@@ -363,7 +456,8 @@ final class CaptionCoordinator: ObservableObject {
+         polishing = true
+         Task {
+             let work = Task.detached {
+-                await Polisher.polish(chinese: next.job.segment.text, draft: next.draft)
++                await Polisher.polish(chinese: next.job.segment.text, draft: next.draft,
++                                      domain: LLMSettings.current.domain)
+             }
+             let timeout = Task {
+                 try await Task.sleep(for: .seconds(6))
+@@ -391,6 +485,11 @@ final class CaptionCoordinator: ObservableObject {
+         saveSettings()
+         partialJob = nil
+         pendingPolish = nil
++        llmPending = nil
++        llmPartial?.task.cancel()
++        let queued = llmFinals
++        llmFinals = []
++        for job in queued { complete(job, translated: "", error: nil) }
+         let pending = finalJobs
+         finalJobs = []
+         for job in pending { complete(job, translated: "", error: nil) }
+diff --git a/BiliSubs/ContentView.swift b/BiliSubs/ContentView.swift
+index a223f9d..004c883 100644
+--- a/BiliSubs/ContentView.swift
++++ b/BiliSubs/ContentView.swift
+@@ -8,6 +8,7 @@ struct ContentView: View {
+     @Environment(\.horizontalSizeClass) private var sizeClass
+     @State private var flipped = false
+     @State private var showHistory = false
++    @State private var showSettings = false
+     @State private var downloadConfiguration: TranslationSession.Configuration?
+ 
+     var body: some View {
+@@ -32,6 +33,7 @@ struct ContentView: View {
+         .sheet(isPresented: $showHistory) {
+             NavigationStack { HistoryView(model: model) }
+         }
++        .sheet(isPresented: $showSettings) { SettingsView(model: model) }
+         .task { await model.activate() }
+         .onChange(of: scenePhase) { _, phase in
+             if phase == .active { model.recover() }
+@@ -73,12 +75,19 @@ struct ContentView: View {
+                     .fill(model.isListening ? Color.green : Color.gray)
+                     .frame(width: 10, height: 10)
+                 VStack(alignment: .leading) {
+-                    Text("iPad Microphone").font(.headline)
++                    Text(model.captureSource.rawValue).font(.headline)
+                     Text(statusLabel)
+                         .font(.caption)
+                         .foregroundStyle(.secondary)
+                 }
+                 Spacer()
++                if model.captureSource == .broadcast {
++                    BroadcastPicker().frame(width: 44, height: 44)
++                }
++                Button { showSettings = true } label: {
++                    Image(systemName: "gearshape").font(.title2)
++                }
++                .accessibilityLabel("Settings")
+                 Button(action: downloadLanguages) {
+                     Image(systemName: "arrow.down.circle").font(.title2)
+                 }
+diff --git a/BiliSubs/LLMTranslator.swift b/BiliSubs/LLMTranslator.swift
+new file mode 100644
+index 0000000..3707151
+--- /dev/null
++++ b/BiliSubs/LLMTranslator.swift
+@@ -0,0 +1,107 @@
++import Foundation
++import Security
++
++struct LLMSettings: Sendable {
++    var enabled: Bool
++    var baseURL: String
++    var model: String
++    var key: String
++    var domain: String
++    var glossary: String
++
++    static let defaultDomain = "A Chinese art and drawing tutorial."
++
++    static var current: LLMSettings {
++        let d = UserDefaults.standard
++        return LLMSettings(
++            enabled: d.bool(forKey: "llmEnabled"),
++            baseURL: d.string(forKey: "llmURL") ?? "https://api.openai.com/v1",
++            model: d.string(forKey: "llmModel") ?? "",
++            key: Keychain.read(),
++            domain: d.string(forKey: "llmDomain") ?? defaultDomain,
++            glossary: d.string(forKey: "llmGlossary") ?? "")
++    }
++
++    /// A proxy may need no key.
++    var isReady: Bool { enabled && !model.isEmpty && baseURL.hasPrefix("https://") }
++}
++
++enum Keychain {
++    private static var query: [String: Any] {
++        [kSecClass as String: kSecClassGenericPassword,
++         kSecAttrService as String: "BiliSubs.llm",
++         kSecAttrAccount as String: "apiKey"]
++    }
++
++    static func read() -> String {
++        var request = query
++        request[kSecReturnData as String] = true
++        var item: CFTypeRef?
++        guard SecItemCopyMatching(request as CFDictionary, &item) == errSecSuccess,
++              let data = item as? Data else { return "" }
++        return String(decoding: data, as: UTF8.self)
++    }
++
++    static func save(_ value: String) {
++        SecItemDelete(query as CFDictionary)
++        guard !value.isEmpty else { return }
++        var item = query
++        item[kSecValueData as String] = Data(value.utf8)
++        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
++        SecItemAdd(item as CFDictionary, nil)
++    }
++}
++
++/// Any OpenAI-compatible /chat/completions endpoint.
++enum LLMTranslator {
++    struct Failure: LocalizedError {
++        let errorDescription: String?
++    }
++
++    private struct Reply: Decodable {
++        struct Choice: Decodable {
++            struct Message: Decodable { let content: String? }
++            let message: Message
++        }
++        let choices: [Choice]
++    }
++
++    static func translate(_ text: String, context: [(String, String)],
++                          settings: LLMSettings) async throws -> String {
++        let base = settings.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
++        guard let url = URL(string: base + "/chat/completions") else {
++            throw Failure(errorDescription: "The base URL is not valid.")
++        }
++        let target = UserDefaults.standard.string(forKey: "target") ?? "en-US"
++        var system = """
++        You translate live video subtitles into natural, conversational language (code: \(target)).
++        Topic: \(settings.domain)
++        The source is speech recognition output and may contain homophone errors; use the topic \
++        and earlier lines to resolve them. The line may be unfinished: translate only what is there.
++        Reply with the translation of the last message only.
++        """
++        if !settings.glossary.isEmpty { system += "\nGlossary:\n" + settings.glossary }
++        var messages = [["role": "system", "content": system]]
++        for (source, translation) in context where !translation.isEmpty {
++            messages.append(["role": "user", "content": source])
++            messages.append(["role": "assistant", "content": translation])
++        }
++        messages.append(["role": "user", "content": text])
++
++        var request = URLRequest(url: url, timeoutInterval: 8)
++        request.httpMethod = "POST"
++        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        if !settings.key.isEmpty {
++            request.setValue("Bearer \(settings.key)", forHTTPHeaderField: "Authorization")
++        }
++        request.httpBody = try JSONSerialization.data(
++            withJSONObject: ["model": settings.model, "messages": messages])
++        let (data, response) = try await URLSession.shared.data(for: request)
++        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
++        guard status == 200 else { throw Failure(errorDescription: "Server returned \(status).") }
++        let result = try JSONDecoder().decode(Reply.self, from: data).choices.first?
++            .message.content?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++        guard !result.isEmpty else { throw Failure(errorDescription: "Empty reply.") }
++        return result
++    }
++}
+diff --git a/BiliSubs/Polisher.swift b/BiliSubs/Polisher.swift
+index d37ddbf..27a038a 100644
+--- a/BiliSubs/Polisher.swift
++++ b/BiliSubs/Polisher.swift
+@@ -15,7 +15,7 @@ enum Polisher {
+         return false
+     }
+ 
+-    static func polish(chinese: String, draft: String) async -> String? {
++    static func polish(chinese: String, draft: String, domain: String) async -> String? {
+         #if canImport(FoundationModels)
+         if #available(iOS 26.0, *), isAvailable {
+             // A new session each time, so the context never fills up.
+@@ -23,6 +23,7 @@ enum Polisher {
+                 You edit English subtitles translated from Chinese. Rewrite the draft as natural, \
+                 conversational English with the same meaning. Do not add, explain or guess anything. \
+                 If the draft already reads well, return it unchanged. Reply with the subtitle only.
++                Topic of the video: \(domain)
+                 """)
+             do {
+                 let response = try await session.respond(
+diff --git a/BiliSubs/SampleStore.swift b/BiliSubs/SampleStore.swift
+index b26ff24..8e67078 100644
+--- a/BiliSubs/SampleStore.swift
++++ b/BiliSubs/SampleStore.swift
+@@ -18,27 +18,47 @@ final class SampleStore: @unchecked Sendable {
+     private var voiced: [Bool] = []       // one per complete frame
+     private var levels: [Float] = []
+     private var noiseFloor: Float = 0.002
++    private var gain: Float = 2
++    private var sensitivity: Float = 0.6
++    private var lastLevel: Float = 0
++    private var lastThreshold: Float = 0.001
+ 
+-    private let pauseFrames = 6           // 0.6 s of quiet ends a line
+-    private let maxFrames = 100           // 10 s forces a cut (music never goes quiet)
++    private let pauseFrames = 8           // 0.8 s of quiet ends a line
++    private let softFrames = 70           // after 7 s, a 0.3 s breath is enough
++    private let maxFrames = 140           // 14 s forces a cut (music never goes quiet)
+     private let capFrames = 1_200         // never hold more than 2 minutes
+ 
+     func append(_ new: [Float]) {
+         lock.lock(); defer { lock.unlock() }
+-        samples.append(contentsOf: new)
++        samples.append(contentsOf: new.map { max(-1, min(1, $0 * gain)) })
+         while (voiced.count + 1) * Self.frameSize <= samples.count {
+             let start = voiced.count * Self.frameSize
+             var sum: Float = 0
+             for i in start..<(start + Self.frameSize) { sum += samples[i] * samples[i] }
+             let level = (sum / Float(Self.frameSize)).squareRoot()
+             // Falls immediately, rises slowly.
+-            noiseFloor = max(0.0005, min(level, noiseFloor * 1.005))
+-            voiced.append(level > min(max(noiseFloor * 2.5, 0.002), 0.02))
++            noiseFloor = max(0.0001, min(level, noiseFloor * 1.005))
++            let minimum = 0.004 * powf(0.05, sensitivity)
++            let threshold = min(max(noiseFloor * (3 - 1.8 * sensitivity), minimum), 0.02)
++            lastLevel = level
++            lastThreshold = threshold
++            voiced.append(level > threshold)
+             levels.append(level)
+         }
+         if voiced.count > capFrames { drop(frames: voiced.count - capFrames) }
+     }
+ 
++    func tune(gain: Float, sensitivity: Float) {
++        lock.lock(); defer { lock.unlock() }
++        self.gain = gain
++        self.sensitivity = sensitivity
++    }
++
++    var meter: (level: Float, threshold: Float) {
++        lock.lock(); defer { lock.unlock() }
++        return (lastLevel, lastThreshold)
++    }
++
+     func next() -> Step {
+         lock.lock(); defer { lock.unlock() }
+ 
+@@ -57,8 +77,8 @@ final class SampleStore: @unchecked Sendable {
+                 quiet = 0
+             } else if speech > 0 {
+                 quiet += 1
+-                if quiet == pauseFrames {
+-                    let cut = index - pauseFrames / 2 + 1
++                if quiet == pauseFrames || (index >= softFrames && quiet == 3) {
++                    let cut = index - quiet / 2 + 1
+                     if speech < 2 {        // a click, not speech
+                         drop(frames: cut)
+                         return .wait
+@@ -71,7 +91,7 @@ final class SampleStore: @unchecked Sendable {
+ 
+         if voiced.count >= maxFrames {
+             // Cut at the quietest point of the last 3 seconds to avoid splitting a word.
+-            let quietest = (maxFrames - 30..<maxFrames).min { levels[$0] < levels[$1] } ?? maxFrames - 1
++            let quietest = (maxFrames - 40..<maxFrames).min { levels[$0] < levels[$1] } ?? maxFrames - 1
+             let cut = (quietest + 1) * Self.frameSize
+             return .line(Array(samples[0..<cut]), consumed: cut)
+         }
+diff --git a/BiliSubs/SettingsView.swift b/BiliSubs/SettingsView.swift
+new file mode 100644
+index 0000000..6657e8c
+--- /dev/null
++++ b/BiliSubs/SettingsView.swift
+@@ -0,0 +1,59 @@
++import SwiftUI
++
++struct SettingsView: View {
++    @ObservedObject var model: CaptionCoordinator
++    @Environment(\.dismiss) private var dismiss
++    @AppStorage("gain") private var gain = 2.0
++    @AppStorage("sensitivity") private var sensitivity = 0.6
++    @AppStorage("llmEnabled") private var enabled = false
++    @AppStorage("llmURL") private var baseURL = "https://api.openai.com/v1"
++    @AppStorage("llmModel") private var modelName = ""
++    @AppStorage("llmDomain") private var domain = LLMSettings.defaultDomain
++    @AppStorage("llmGlossary") private var glossary = ""
++    @State private var key = Keychain.read()
++
++    var body: some View {
++        NavigationStack {
++            Form {
++                Section("Audio") {
++                    Picker("Source", selection: $model.captureSource) {
++                        ForEach(CaptureSource.allCases) { Text($0.rawValue).tag($0) }
++                    }
++                    if model.captureSource == .microphone {
++                        Text("Input gain \(gain, specifier: "%.1f")×")
++                        Slider(value: $gain, in: 1...10)
++                    }
++                    Text("Voice sensitivity")
++                    Slider(value: $sensitivity, in: 0...1)
++                    TimelineView(.periodic(from: .now, by: 0.2)) { _ in
++                        let meter = model.meter
++                        ProgressView(value: Double(min(sqrt(meter.level) * 3, 1))) {
++                            Text(meter.level > meter.threshold ? "Speech detected" : "Quiet")
++                        }
++                    }
++                }
++                Section {
++                    Toggle("Use LLM translation", isOn: $enabled)
++                    TextField("Base URL (https)", text: $baseURL)
++                        .keyboardType(.URL)
++                    TextField("Model name", text: $modelName)
++                    SecureField("API key", text: $key)
++                    TextField("Topic", text: $domain, axis: .vertical)
++                    TextField("Glossary, one “中文 = English” per line", text: $glossary, axis: .vertical)
++                        .lineLimit(4...12)
++                } header: {
++                    Text("Translation")
++                } footer: {
++                    Text("When on, transcribed text is sent to this server. Apple translation is used if a request fails.")
++                }
++                .textInputAutocapitalization(.never)
++                .autocorrectionDisabled()
++            }
++            .navigationTitle("Settings")
++            .toolbar { Button("Done") { dismiss() } }
++            .onChange(of: key) { _, value in Keychain.save(value) }
++            .onChange(of: gain) { _, _ in model.applyTuning() }
++            .onChange(of: sensitivity) { _, _ in model.applyTuning() }
++        }
++    }
++}
+diff --git a/BiliSubs/SpeechEngine.swift b/BiliSubs/SpeechEngine.swift
+index 3a05417..ee48b8e 100644
+--- a/BiliSubs/SpeechEngine.swift
++++ b/BiliSubs/SpeechEngine.swift
+@@ -74,7 +74,7 @@ struct SpeechEngine: @unchecked Sendable {
+ 
+         // .measurement mode has no automatic gain, so speaker audio arrives quiet.
+         let peak = samples.reduce(Float(0)) { max($0, abs($1)) }
+-        let gain = peak > 0 ? min(0.9 / peak, 20) : 1
++        let gain = peak > 0 ? min(0.9 / peak, 40) : 1
+         let results: [TranscriptionResult] = try await kit.transcribe(
+             audioArray: gain > 1 ? samples.map { $0 * gain } : samples,
+             decodeOptions: options)
+diff --git a/BiliSubs/VideoRenderer.swift b/BiliSubs/VideoRenderer.swift
+index a24bd17..34a4974 100644
+--- a/BiliSubs/VideoRenderer.swift
++++ b/BiliSubs/VideoRenderer.swift
+@@ -8,7 +8,7 @@ final class CaptionRenderer {
+     let displayLayer = AVSampleBufferDisplayLayer()
+     var onTick: (() -> Void)?
+ 
+-    private let size = CGSize(width: 1280, height: 400)
++    private let size = CGSize(width: 1280, height: 480)
+     private var frame: CVPixelBuffer?
+     private var loop: Task<Void, Never>?
+     private var previous: CaptionLine?
+@@ -71,14 +71,16 @@ final class CaptionRenderer {
+             if let previous {
+                 let text = mode == .original || previous.translation.isEmpty
+                     ? previous.original : previous.translation
+-                lines.append((String(text.suffix(140)), .gray, 36))
++                let holding = mode != .original && current.translation.isEmpty
++                lines.append((String(text.suffix(holding ? 400 : 200)),
++                              holding ? .white : .lightGray, holding ? 56 : 40))
+             }
+             if mode != .translated {
+                 lines.append((String(current.original.suffix(120)), .lightGray, mode == .original ? 64 : 40))
+             }
+-            if mode != .original {
++            if mode != .original, !current.translation.isEmpty || previous == nil {
+                 let text = current.translation.isEmpty ? "…" : current.translation
+-                lines.append((String(text.suffix(260)), .white, 56))
++                lines.append((String(text.suffix(400)), .white, 56))
+             }
+             lines.append((status, .darkGray, 26))
+         } else {
+diff --git a/Broadcast/SampleHandler.swift b/Broadcast/SampleHandler.swift
+new file mode 100644
+index 0000000..6ee558a
+--- /dev/null
++++ b/Broadcast/SampleHandler.swift
+@@ -0,0 +1,122 @@
++import CoreMedia
++import Network
++import ReplayKit
++
++/// Sends app audio as 16 kHz mono Float32 to the main app over loopback.
++/// No App Group is needed. Keep it small: extensions have about 50 MB of memory.
++class SampleHandler: RPBroadcastSampleHandler {
++    private let queue = DispatchQueue(label: "bilisubs.send")
++    private var connection: NWConnection?
++    private var ready = false
++    private var inFlight = 0
++    private var stopped = false
++    private var lastConnected = Date()
++    private var phase = 0.0
++    private var sum: Float = 0
++    private var count = 0
++
++    override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
++        queue.async { self.lastConnected = Date(); self.connect() }
++    }
++
++    override func broadcastFinished() {
++        queue.async { self.stopped = true; self.connection?.cancel() }
++    }
++
++    private func connect() {
++        guard !stopped else { return }
++        let new = NWConnection(host: "127.0.0.1", port: 47213, using: .tcp)
++        new.stateUpdateHandler = { [weak self, weak new] state in
++            guard let self, let new, self.connection === new else { return }
++            switch state {
++            case .ready: self.ready = true
++            case .waiting, .failed: self.retry()
++            default: break
++            }
++        }
++        connection = new
++        new.start(queue: queue)
++    }
++
++    private func retry() {
++        ready = false
++        inFlight = 0
++        connection?.cancel()
++        connection = nil
++        queue.asyncAfter(deadline: .now() + 1) {
++            if self.connection == nil { self.connect() }
++        }
++    }
++
++    override func processSampleBuffer(_ buffer: CMSampleBuffer, with type: RPSampleBufferType) {
++        guard type == .audioApp else { return }
++        queue.sync {
++            guard !stopped else { return }
++            if ready {
++                lastConnected = Date()
++            } else if Date().timeIntervalSince(lastConnected) > 20 {
++                stopped = true
++                finishBroadcastWithError(NSError(domain: "BiliSubs", code: 1, userInfo: [
++                    NSLocalizedFailureReasonErrorKey:
++                        "Open BiliSubs, choose App audio, tap Resume, then start again."]))
++                return
++            }
++            let data = convert(buffer)
++            // Drop audio rather than grow without limit.
++            guard ready, !data.isEmpty, inFlight < 500_000 else { return }
++            inFlight += data.count
++            connection?.send(content: data, completion: .contentProcessed { [weak self] _ in
++                guard let self else { return }
++                self.inFlight = max(0, self.inFlight - data.count)
++            })
++        }
++    }
++
++    /// App audio is usually 44.1 kHz stereo Int16, often big-endian.
++    private func convert(_ buffer: CMSampleBuffer) -> Data {
++        guard let description = CMSampleBufferGetFormatDescription(buffer),
++              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
++              let block = CMSampleBufferGetDataBuffer(buffer) else { return Data() }
++        var bytes = [UInt8](repeating: 0, count: CMBlockBufferGetDataLength(block))
++        guard !bytes.isEmpty,
++              CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: bytes.count,
++                                         destination: &bytes) == noErr else { return Data() }
++        let isFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
++        let bigEndian = asbd.mFormatFlags & kAudioFormatFlagIsBigEndian != 0
++        let planar = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
++        let channels = Int(asbd.mChannelsPerFrame)
++        let width = Int(asbd.mBitsPerChannel / 8)
++        guard channels > 0, width == (isFloat ? 4 : 2), asbd.mSampleRate >= 16_000 else { return Data() }
++        let frames = bytes.count / (width * channels)
++        let ratio = asbd.mSampleRate / 16_000
++        var output: [Float] = []
++
++        bytes.withUnsafeBytes { raw in
++            for frame in 0..<frames {
++                var mixed: Float = 0
++                for channel in 0..<channels {
++                    let index = planar ? channel * frames + frame : frame * channels + channel
++                    if isFloat {
++                        var bits = raw.loadUnaligned(fromByteOffset: index * 4, as: UInt32.self)
++                        if bigEndian { bits = bits.byteSwapped }
++                        mixed += Float(bitPattern: bits)
++                    } else {
++                        var bits = raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self)
++                        if bigEndian { bits = bits.byteSwapped }
++                        mixed += Float(bits) / 32768
++                    }
++                }
++                sum += mixed / Float(channels)
++                count += 1
++                phase += 1
++                if phase >= ratio {
++                    phase -= ratio
++                    output.append(sum / Float(count))
++                    sum = 0
++                    count = 0
++                }
++            }
++        }
++        return output.withUnsafeBufferPointer { Data(buffer: $0) }
++    }
++}
+diff --git a/project.yml b/project.yml
+index 72c5c69..9c36ce2 100644
+--- a/project.yml
++++ b/project.yml
+@@ -14,6 +14,8 @@ targets:
+     dependencies:
+       - package: WhisperKit
+         product: WhisperKit
++      - target: BiliSubsBroadcast
++        embed: true
+     info:
+       path: Generated/Info.plist
+       properties:
+@@ -38,3 +40,22 @@ targets:
+         TARGETED_DEVICE_FAMILY: "1,2"
+         SWIFT_VERSION: "5.0"
+     scheme: {}
++  BiliSubsBroadcast:
++    type: app-extension
++    platform: iOS
++    sources: [Broadcast]
++    info:
++      path: Generated/Broadcast-Info.plist
++      properties:
++        CFBundleDisplayName: BiliSubs Audio
++        CFBundleShortVersionString: "4.0"
++        CFBundleVersion: "4"
++        NSExtension:
++          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
++          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
++          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
++    settings:
++      base:
++        PRODUCT_BUNDLE_IDENTIFIER: com.bigrat.bilisubs.broadcast
++        TARGETED_DEVICE_FAMILY: "1,2"
++        SWIFT_VERSION: "5.0"
+-- 
+2.43.0
+
