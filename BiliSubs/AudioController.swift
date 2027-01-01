@@ -26,6 +26,7 @@ final class AudioController {
         try session.setCategory(.playAndRecord, mode: .measurement,
                                 options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
         try session.setActive(true)
+        if session.isInputGainSettable { try? session.setInputGain(1) }
         try startEngine(store: store)
     }
 

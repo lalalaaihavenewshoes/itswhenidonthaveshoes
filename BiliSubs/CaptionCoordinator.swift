@@ -18,6 +18,17 @@ final class CaptionCoordinator: ObservableObject {
     /// Used only before iOS 26, where a session must come from `.translationTask`.
     @Published private(set) var viewConfiguration: TranslationSession.Configuration? = nil
 
+    @Published var captureSource: CaptureSource { didSet {
+        UserDefaults.standard.set(captureSource.rawValue, forKey: "capture")
+        if isListening { startListening() }
+    } }
+
+    private let receiver = BroadcastReceiver()
+    private var llmFinals: [TranslationJob] = []
+    private var llmWorkers: [String: Task<Void, Never>] = [:]
+    private var llmPartial: (key: String, task: Task<Void, Never>)?
+    private var llmPending: TranslationJob?
+
     let renderer: CaptionRenderer
     let pip: PiPController
 
@@ -51,6 +62,7 @@ final class CaptionCoordinator: ObservableObject {
         naturalPhrasing = defaults.bool(forKey: "natural")
         targetID = defaults.string(forKey: "target") ?? "en-US"
         mode = DisplayMode(rawValue: defaults.string(forKey: "mode") ?? "") ?? .bilingual
+        captureSource = CaptureSource(rawValue: defaults.string(forKey: "capture") ?? "") ?? .microphone
         history = HistoryStore.load()
         let renderer = CaptionRenderer()
         self.renderer = renderer
@@ -144,8 +156,16 @@ final class CaptionCoordinator: ObservableObject {
         stopTranscriber()
         guard let speech else { return }
         let transcriber = StreamingTranscriber()
+        tune(transcriber.store)
         do {
-            try audio.startMicrophone(into: transcriber.store)
+            if captureSource == .microphone {
+                receiver.stop()
+                try audio.startMicrophone(into: transcriber.store)
+            } else {
+                // Silent playback keeps the app running while the extension sends audio.
+                try audio.startKeepAlive()
+                try receiver.start(into: transcriber.store)
+            }
         } catch {
             isListening = false
             notice = error.localizedDescription
@@ -187,6 +207,7 @@ final class CaptionCoordinator: ObservableObject {
 
     private func pause() {
         audio.stop()
+        receiver.stop()
         stopTranscriber()
         isListening = false
         // Keeps the app alive so a PiP window stays up while paused.
@@ -242,6 +263,8 @@ final class CaptionCoordinator: ObservableObject {
         let outdated = job.source != translationID(for: sourceID) || job.target != targetID
         if sameLanguage || outdated {
             complete(job, translated: "", error: nil)
+        } else if LLMSettings.current.isReady {
+            enqueueLLM(job)
         } else if segment.isFinal {
             if partialJob?.key == job.key { partialJob = nil }
             if partialWork?.key == job.key { partialWork?.task.cancel() }
@@ -252,6 +275,75 @@ final class CaptionCoordinator: ObservableObject {
         }
         redraw()
     }
+
+    // MARK: - LLM translation
+
+    private func enqueueLLM(_ job: TranslationJob) {
+        if job.segment.isFinal {
+            llmPending = nil
+            if llmPartial?.key == job.key { llmPartial?.task.cancel() }
+            llmFinals.append(job)
+            // Too far behind: the oldest goes to Apple's translator.
+            if llmFinals.count > 3 { finalJobs.append(llmFinals.removeFirst()) }
+            startLLMFinals()
+        } else {
+            // One interim request at a time. The newest text waits, so requests finish.
+            llmPending = job
+            startLLMPartial()
+        }
+    }
+
+    private func startLLMPartial() {
+        guard llmPartial == nil, let job = llmPending else { return }
+        llmPending = nil
+        let context = recentContext(before: job.key)
+        let task = Task {
+            let text = try? await LLMTranslator.translate(
+                job.segment.text, context: context, settings: .current)
+            if let text, !Task.isCancelled, !finished.contains(job.key) { show(text, for: job.key) }
+            llmPartial = nil
+            startLLMPartial()
+        }
+        llmPartial = (job.key, task)
+    }
+
+    private func startLLMFinals() {
+        while llmWorkers.count < 2, !llmFinals.isEmpty {
+            let job = llmFinals.removeFirst()
+            let context = recentContext(before: job.key)
+            llmWorkers[job.key] = Task {
+                do {
+                    let text = try await LLMTranslator.translate(
+                        job.segment.text, context: context, settings: .current)
+                    complete(job, translated: text, error: nil, fromLLM: true)
+                } catch {
+                    if !Task.isCancelled {
+                        notice = "LLM: \(error.localizedDescription) Using Apple translation."
+                    }
+                    finalJobs.append(job)
+                }
+                llmWorkers[job.key] = nil
+                startLLMFinals()
+            }
+        }
+    }
+
+    private func recentContext(before key: String) -> [(String, String)] {
+        lines.prefix { $0.id != key }.suffix(4).map { ($0.original, $0.translation) }
+    }
+
+    // MARK: - Tuning
+
+    private func tune(_ store: SampleStore) {
+        let defaults = UserDefaults.standard
+        let gain = defaults.object(forKey: "gain") as? Double ?? 2
+        store.tune(gain: captureSource == .microphone ? Float(gain) : 1,
+                   sensitivity: Float(defaults.object(forKey: "sensitivity") as? Double ?? 0.6))
+    }
+
+    func applyTuning() { if let store = transcriber?.store { tune(store) } }
+
+    var meter: (level: Float, threshold: Float) { transcriber?.store.meter ?? (0, 0) }
 
     // MARK: - Translation
 
@@ -331,7 +423,8 @@ final class CaptionCoordinator: ObservableObject {
         return partialJob
     }
 
-    private func complete(_ job: TranslationJob, translated: String, error: String?) {
+    private func complete(_ job: TranslationJob, translated: String, error: String?,
+                          fromLLM: Bool = false) {
         // A partial that finishes after its final is stale.
         if !job.segment.isFinal, finished.contains(job.key) { return }
         if let error { notice = "Translation: \(error). Try Download Languages." }
@@ -344,7 +437,7 @@ final class CaptionCoordinator: ObservableObject {
         history = Array(history.suffix(2000))
         HistoryStore.save(history)
 
-        if naturalPhrasing, !translated.isEmpty, job.source.hasPrefix("zh"), job.target.hasPrefix("en") {
+        if naturalPhrasing, !fromLLM, !translated.isEmpty, job.source.hasPrefix("zh"), job.target.hasPrefix("en") {
             pendingPolish = (job, translated)    // replaces any older request still waiting
             polishNext()
         }
@@ -363,7 +456,8 @@ final class CaptionCoordinator: ObservableObject {
         polishing = true
         Task {
             let work = Task.detached {
-                await Polisher.polish(chinese: next.job.segment.text, draft: next.draft)
+                await Polisher.polish(chinese: next.job.segment.text, draft: next.draft,
+                                      domain: LLMSettings.current.domain)
             }
             let timeout = Task {
                 try await Task.sleep(for: .seconds(6))
@@ -391,6 +485,11 @@ final class CaptionCoordinator: ObservableObject {
         saveSettings()
         partialJob = nil
         pendingPolish = nil
+        llmPending = nil
+        llmPartial?.task.cancel()
+        let queued = llmFinals
+        llmFinals = []
+        for job in queued { complete(job, translated: "", error: nil) }
         let pending = finalJobs
         finalJobs = []
         for job in pending { complete(job, translated: "", error: nil) }

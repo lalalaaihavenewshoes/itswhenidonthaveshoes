@@ -8,7 +8,7 @@ final class CaptionRenderer {
     let displayLayer = AVSampleBufferDisplayLayer()
     var onTick: (() -> Void)?
 
-    private let size = CGSize(width: 1280, height: 400)
+    private let size = CGSize(width: 1280, height: 480)
     private var frame: CVPixelBuffer?
     private var loop: Task<Void, Never>?
     private var previous: CaptionLine?
@@ -71,14 +71,16 @@ final class CaptionRenderer {
             if let previous {
                 let text = mode == .original || previous.translation.isEmpty
                     ? previous.original : previous.translation
-                lines.append((String(text.suffix(140)), .gray, 36))
+                let holding = mode != .original && current.translation.isEmpty
+                lines.append((String(text.suffix(holding ? 400 : 200)),
+                              holding ? .white : .lightGray, holding ? 56 : 40))
             }
             if mode != .translated {
                 lines.append((String(current.original.suffix(120)), .lightGray, mode == .original ? 64 : 40))
             }
-            if mode != .original {
+            if mode != .original, !current.translation.isEmpty || previous == nil {
                 let text = current.translation.isEmpty ? "…" : current.translation
-                lines.append((String(text.suffix(260)), .white, 56))
+                lines.append((String(text.suffix(400)), .white, 56))
             }
             lines.append((status, .darkGray, 26))
         } else {

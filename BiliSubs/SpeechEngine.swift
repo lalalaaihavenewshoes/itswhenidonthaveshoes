@@ -74,7 +74,7 @@ struct SpeechEngine: @unchecked Sendable {
 
         // .measurement mode has no automatic gain, so speaker audio arrives quiet.
         let peak = samples.reduce(Float(0)) { max($0, abs($1)) }
-        let gain = peak > 0 ? min(0.9 / peak, 20) : 1
+        let gain = peak > 0 ? min(0.9 / peak, 40) : 1
         let results: [TranscriptionResult] = try await kit.transcribe(
             audioArray: gain > 1 ? samples.map { $0 * gain } : samples,
             decodeOptions: options)

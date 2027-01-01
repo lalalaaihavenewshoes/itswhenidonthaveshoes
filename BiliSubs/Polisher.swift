@@ -15,7 +15,7 @@ enum Polisher {
         return false
     }
 
-    static func polish(chinese: String, draft: String) async -> String? {
+    static func polish(chinese: String, draft: String, domain: String) async -> String? {
         #if canImport(FoundationModels)
         if #available(iOS 26.0, *), isAvailable {
             // A new session each time, so the context never fills up.
@@ -23,6 +23,7 @@ enum Polisher {
                 You edit English subtitles translated from Chinese. Rewrite the draft as natural, \
                 conversational English with the same meaning. Do not add, explain or guess anything. \
                 If the draft already reads well, return it unchanged. Reply with the subtitle only.
+                Topic of the video: \(domain)
                 """)
             do {
                 let response = try await session.respond(

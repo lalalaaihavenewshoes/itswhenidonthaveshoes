@@ -8,6 +8,7 @@ struct ContentView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var flipped = false
     @State private var showHistory = false
+    @State private var showSettings = false
     @State private var downloadConfiguration: TranslationSession.Configuration?
 
     var body: some View {
@@ -32,6 +33,7 @@ struct ContentView: View {
         .sheet(isPresented: $showHistory) {
             NavigationStack { HistoryView(model: model) }
         }
+        .sheet(isPresented: $showSettings) { SettingsView(model: model) }
         .task { await model.activate() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { model.recover() }
@@ -73,12 +75,19 @@ struct ContentView: View {
                     .fill(model.isListening ? Color.green : Color.gray)
                     .frame(width: 10, height: 10)
                 VStack(alignment: .leading) {
-                    Text("iPad Microphone").font(.headline)
+                    Text(model.captureSource.rawValue).font(.headline)
                     Text(statusLabel)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if model.captureSource == .broadcast {
+                    BroadcastPicker().frame(width: 44, height: 44)
+                }
+                Button { showSettings = true } label: {
+                    Image(systemName: "gearshape").font(.title2)
+                }
+                .accessibilityLabel("Settings")
                 Button(action: downloadLanguages) {
                     Image(systemName: "arrow.down.circle").font(.title2)
                 }
