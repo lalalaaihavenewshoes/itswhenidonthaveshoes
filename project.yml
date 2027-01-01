@@ -1,0 +1,40 @@
+name: BiliSubs
+options:
+  deploymentTarget:
+    iOS: "18.0"
+packages:
+  WhisperKit:
+    url: https://github.com/argmaxinc/WhisperKit
+    exactVersion: 1.2.0
+targets:
+  BiliSubs:
+    type: application
+    platform: iOS
+    sources: [BiliSubs]
+    dependencies:
+      - package: WhisperKit
+        product: WhisperKit
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: BiliSubs
+        CFBundleShortVersionString: "4.0"
+        CFBundleVersion: "4"
+        UILaunchScreen: {}
+        UIBackgroundModes: [audio]
+        NSMicrophoneUsageDescription: Listens to nearby speech to caption and translate it.
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.bigrat.bilisubs
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+    scheme: {}

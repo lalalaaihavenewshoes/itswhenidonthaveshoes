@@ -1,0 +1,1297 @@
+From 125f200aa7d998521b93e0ea7e4ccf160ee26bf6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 02:11:38 +0000
+Subject: [PATCH] Use WhisperKit for speech, debounced translation and optional
+ natural phrasing
+
+---
+ BiliSubs/AudioController.swift    |  48 ++++-
+ BiliSubs/CaptionCoordinator.swift | 279 ++++++++++++++++++++++--------
+ BiliSubs/ContentView.swift        |  44 ++++-
+ BiliSubs/LiveRecognizer.swift     | 169 ------------------
+ BiliSubs/Models.swift             |  12 +-
+ BiliSubs/Polisher.swift           |  43 +++++
+ BiliSubs/SampleStore.swift        |  92 ++++++++++
+ BiliSubs/SpeechEngine.swift       | 178 +++++++++++++++++++
+ BiliSubs/VideoRenderer.swift      |  34 ++--
+ README.md                         |   8 +-
+ project.yml                       |  14 +-
+ 11 files changed, 649 insertions(+), 272 deletions(-)
+ delete mode 100644 BiliSubs/LiveRecognizer.swift
+ create mode 100644 BiliSubs/Polisher.swift
+ create mode 100644 BiliSubs/SampleStore.swift
+ create mode 100644 BiliSubs/SpeechEngine.swift
+
+diff --git a/BiliSubs/AudioController.swift b/BiliSubs/AudioController.swift
+index d9d4bed..bf077df 100644
+--- a/BiliSubs/AudioController.swift
++++ b/BiliSubs/AudioController.swift
+@@ -5,7 +5,7 @@ enum AudioError: LocalizedError {
+     var errorDescription: String? { "No microphone input is available." }
+ }
+ 
+-/// Captures the microphone. While paused, silent mixable audio keeps PiP alive.
++/// Captures the microphone as 16 kHz mono. While paused, silent mixable audio keeps PiP alive.
+ /// Not actor-isolated: the tap block runs on an audio thread.
+ final class AudioController {
+     private var engine: AVAudioEngine?
+@@ -16,16 +16,17 @@ final class AudioController {
+         let session = AVAudioSession.sharedInstance()
+         try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+         try session.setActive(true)
+-        try startEngine(recognizer: nil)
++        try startEngine(store: nil)
+     }
+ 
+-    func startMicrophone(_ recognizer: LiveRecognizer) throws {
++    func startMicrophone(into store: SampleStore) throws {
+         stop()
+         let session = AVAudioSession.sharedInstance()
+-        try session.setCategory(.playAndRecord, mode: .default,
++        // .measurement turns off voice processing, which would suppress the iPad's own speakers.
++        try session.setCategory(.playAndRecord, mode: .measurement,
+                                 options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
+         try session.setActive(true)
+-        try startEngine(recognizer: recognizer)
++        try startEngine(store: store)
+     }
+ 
+     var isRunning: Bool { engine?.isRunning == true }
+@@ -38,7 +39,7 @@ final class AudioController {
+         engine = nil
+     }
+ 
+-    private func startEngine(recognizer: LiveRecognizer?) throws {
++    private func startEngine(store: SampleStore?) throws {
+         let engine = AVAudioEngine()
+         let player = AVAudioPlayerNode()
+         engine.attach(player)
+@@ -50,13 +51,42 @@ final class AudioController {
+         }
+         engine.connect(player, to: engine.mainMixerNode, format: format)
+ 
+-        if let recognizer {
++        if let store {
+             let input = engine.inputNode
+             let inputFormat = input.outputFormat(forBus: 0)
+             // installTap raises an exception if no input is available.
+-            guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else { throw AudioError.noInput }
++            guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
++                  let mono = AVAudioFormat(standardFormatWithSampleRate: inputFormat.sampleRate, channels: 1),
++                  let target = AVAudioFormat(standardFormatWithSampleRate: Double(SampleStore.sampleRate),
++                                             channels: 1),
++                  let converter = AVAudioConverter(from: mono, to: target)
++            else { throw AudioError.noInput }
++
+             input.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { buffer, _ in
+-                recognizer.append(buffer)
++                let capacity = AVAudioFrameCount(
++                    Double(buffer.frameLength) * target.sampleRate / mono.sampleRate) + 32
++                guard let source = buffer.floatChannelData?[0],
++                      let first = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength),
++                      let destination = first.floatChannelData?[0],
++                      let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity)
++                else { return }
++                first.frameLength = buffer.frameLength
++                destination.update(from: source, count: Int(buffer.frameLength))
++
++                var supplied = false
++                var error: NSError?
++                converter.convert(to: output, error: &error) { _, status in
++                    if supplied {
++                        status.pointee = .noDataNow
++                        return nil
++                    }
++                    supplied = true
++                    status.pointee = .haveData
++                    return first
++                }
++                if error == nil, let result = output.floatChannelData?[0] {
++                    store.append(Array(UnsafeBufferPointer(start: result, count: Int(output.frameLength))))
++                }
+             }
+             hasTap = true
+         }
+diff --git a/BiliSubs/CaptionCoordinator.swift b/BiliSubs/CaptionCoordinator.swift
+index a97e0a7..5f58068 100644
+--- a/BiliSubs/CaptionCoordinator.swift
++++ b/BiliSubs/CaptionCoordinator.swift
+@@ -1,5 +1,4 @@
+ @preconcurrency import AVFoundation
+-@preconcurrency import Speech
+ import SwiftUI
+ @preconcurrency import Translation
+ 
+@@ -8,7 +7,11 @@ final class CaptionCoordinator: ObservableObject {
+     @Published var sourceID: String { didSet { languagesChanged() } }
+     @Published var targetID: String { didSet { languagesChanged() } }
+     @Published var mode: DisplayMode { didSet { saveSettings(); redraw() } }
++    @Published var model: WhisperModel { didSet { if model != oldValue { saveSettings(); modelChanged() } } }
++    @Published var naturalPhrasing: Bool { didSet { saveSettings(); if !naturalPhrasing { pendingPolish = nil } } }
++    @Published private(set) var modelPhase = ModelPhase.loading(nil)
+     @Published private(set) var isListening = false
++    @Published private(set) var hasPartial = false
+     @Published private(set) var lines: [CaptionLine] = []
+     @Published var notice: String? = nil
+     @Published private(set) var history: [HistoryEntry]
+@@ -19,7 +22,17 @@ final class CaptionCoordinator: ObservableObject {
+     let pip: PiPController
+ 
+     private let audio = AudioController()
+-    private var recognizer: LiveRecognizer?
++    private var speech: SpeechEngine?
++    private var transcriber: StreamingTranscriber?
++    private var previousLoop: Task<Void, Never>?
++    private var loading: Task<Void, Never>?
++    private var recognizerID = ""
++    private var openJob: TranslationJob?
++    private var wantsListening = true
++    private var partialQueuedAt = Date.distantPast
++    private var partialWork: (key: String, task: Task<String, Error>)?
++    private var polishing = false
++    private var pendingPolish: (job: TranslationJob, draft: String)?
+     private var directTranslation: Task<Void, Never>?
+     private var activated = false
+     private let historySession = UUID().uuidString
+@@ -32,7 +45,10 @@ final class CaptionCoordinator: ObservableObject {
+ 
+     init() {
+         let defaults = UserDefaults.standard
+-        sourceID = defaults.string(forKey: "source") ?? "zh-CN"
++        let saved = defaults.string(forKey: "source") ?? "zh-CN"
++        sourceID = SpeechLanguage.all.contains { $0.id == saved } ? saved : "zh-CN"
++        model = WhisperModel(rawValue: defaults.string(forKey: "model") ?? "") ?? .balanced
++        naturalPhrasing = defaults.bool(forKey: "natural")
+         targetID = defaults.string(forKey: "target") ?? "en-US"
+         mode = DisplayMode(rawValue: defaults.string(forKey: "mode") ?? "") ?? .bilingual
+         history = HistoryStore.load()
+@@ -50,96 +66,152 @@ final class CaptionCoordinator: ObservableObject {
+         renderer.start()
+         redraw()
+         configureTranslation()
+-        await resume()
++        // Silent audio keeps the app (and PiP) alive during a long first download.
++        do { try audio.startKeepAlive() } catch { notice = error.localizedDescription }
++        guard await AVAudioApplication.requestRecordPermission() else {
++            wantsListening = false
++            notice = "Allow Microphone access in Settings > BiliSubs, then tap Resume."
++            loadModel()
++            return
++        }
++        loadModel()
+     }
+ 
+     func toggleListening() {
+         if isListening {
++            wantsListening = false
+             pause()
+         } else {
+-            Task { await resume() }
++            wantsListening = true
++            Task {
++                guard await AVAudioApplication.requestRecordPermission() else {
++                    notice = "Allow Microphone access in Settings > BiliSubs."
++                    return
++                }
++                if speech != nil { startListening() } else if case .failed = modelPhase { loadModel() }
++            }
+         }
+     }
+ 
+-    private func resume() async {
+-        guard await Self.requestSpeechAuthorization() == .authorized else {
+-            notice = "Allow Speech Recognition in Settings > BiliSubs."
+-            return
+-        }
+-        guard await AVAudioApplication.requestRecordPermission() else {
+-            notice = "Allow Microphone access in Settings > BiliSubs."
+-            return
++    // MARK: - Model
++
++    func loadModel() {
++        loading?.cancel()
++        speech = nil
++        modelPhase = .loading(nil)
++        redraw()
++        let choice = model
++        let owner = self
++        let old = previousLoop
++        loading = Task {
++            await old?.value
++            guard !Task.isCancelled else { return }
++            do {
++                let engine = try await SpeechEngine.load(choice) { fraction in
++                    Task { @MainActor in owner.downloadProgress(fraction, for: choice) }
++                }
++                guard !Task.isCancelled else { return }
++                speech = engine
++                modelPhase = .ready
++                redraw()
++                if wantsListening { startListening() }
++            } catch {
++                guard !Task.isCancelled else { return }
++                modelPhase = .failed(error.localizedDescription)
++                redraw()
++            }
+         }
+-        startListening()
+     }
+ 
++    private func downloadProgress(_ fraction: Double?, for choice: WhisperModel) {
++        guard choice == model, speech == nil else { return }
++        if case .failed = modelPhase { return }
++        modelPhase = .loading(fraction)
++        redraw()
++    }
++
++    private func modelChanged() {
++        guard activated else { return }
++        stopTranscriber()
++        isListening = false
++        do { try audio.startKeepAlive() } catch { notice = error.localizedDescription }
++        loadModel()
++    }
++
++    // MARK: - Capture
++
+     private func startListening() {
+-        stopRecognizer()
++        stopTranscriber()
++        guard let speech else { return }
++        let transcriber = StreamingTranscriber()
+         do {
+-            // Each recognizer numbers its segments from 1, so keys include its own ID.
+-            let recognizerID = UUID().uuidString
+-            let source = translationID(for: sourceID)
+-            let target = targetID
+-            let owner = self
+-            let recognizer = try LiveRecognizer(
+-                localeID: sourceID,
+-                onSegment: { segment in
+-                    DispatchQueue.main.async {
+-                        MainActor.assumeIsolated {
+-                            owner.ingest(TranslationJob(key: "\(recognizerID)#\(segment.id)",
+-                                                        segment: segment,
+-                                                        source: source, target: target))
+-                        }
+-                    }
+-                },
+-                onError: { message in
+-                    DispatchQueue.main.async {
+-                        MainActor.assumeIsolated { owner.report(message) }
+-                    }
+-                })
+-            recognizer.start()
+-            self.recognizer = recognizer
+-            try audio.startMicrophone(recognizer)
+-            isListening = true
+-            notice = nil
++            try audio.startMicrophone(into: transcriber.store)
+         } catch {
+-            stopRecognizer()
+             isListening = false
+             notice = error.localizedDescription
++            return
+         }
++        // Each run numbers its segments from 1, so keys include its own ID.
++        let runID = UUID().uuidString
++        recognizerID = runID
++        let source = translationID(for: sourceID)
++        let target = targetID
++        transcriber.start(
++            engine: speech, language: String(sourceID.prefix(2)), after: previousLoop,
++            onSegment: { [weak self] segment in
++                guard let self, self.recognizerID == runID else { return }
++                self.ingest(TranslationJob(key: "\(runID)#\(segment.id)", segment: segment,
++                                           source: source, target: target))
++            },
++            onError: { [weak self] message in self?.report(message) })
++        self.transcriber = transcriber
++        isListening = true
++        notice = nil
++        redraw()
+     }
+ 
+-    private func stopRecognizer() {
+-        recognizer?.stop()
+-        recognizer = nil
++    private func stopTranscriber() {
++        recognizerID = ""
++        if let transcriber { previousLoop = transcriber.stop() }
++        transcriber = nil
++        // Keep the words on screen: the unfinished line becomes final.
++        if let job = openJob {
++            let old = job.segment
++            ingest(TranslationJob(
++                key: job.key,
++                segment: CaptionSegment(id: old.id, text: old.text, isFinal: true,
++                                        start: old.start, end: old.end),
++                source: job.source, target: job.target))
++        }
+     }
+ 
+     private func pause() {
+         audio.stop()
+-        stopRecognizer()
++        stopTranscriber()
+         isListening = false
+         // Keeps the app alive so a PiP window stays up while paused.
+         do { try audio.startKeepAlive() } catch { notice = error.localizedDescription }
++        redraw()
+     }
+ 
+     /// Restarts the microphone after an interruption or audio route change.
+     func recover() {
+-        if isListening, !audio.isRunning { startListening() }
++        guard activated, !audio.isRunning else { return }
++        if isListening {
++            startListening()
++        } else {
++            do { try audio.startKeepAlive() } catch { notice = error.localizedDescription }
++        }
+     }
+ 
+     func clearScreen() {
++        stopTranscriber()
+         cleared.formUnion(lines.map(\.id))
+         lines = []
+         redraw()
+         if isListening { startListening() }
+     }
+ 
+-    nonisolated private static func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
+-        await withCheckedContinuation { continuation in
+-            SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+-        }
+-    }
+-
+     // MARK: - Incoming speech
+ 
+     private func ingest(_ job: TranslationJob) {
+@@ -147,6 +219,8 @@ final class CaptionCoordinator: ObservableObject {
+         guard !finished.contains(job.key) else { return }
+         if !segment.isFinal, seenText[job.key] == segment.text { return }
+         seenText[job.key] = segment.text
++        openJob = segment.isFinal ? nil : job
++        hasPartial = !segment.isFinal
+         if segment.isFinal {
+             finished.insert(job.key)
+             seenText[job.key] = nil
+@@ -170,9 +244,11 @@ final class CaptionCoordinator: ObservableObject {
+             complete(job, translated: "", error: nil)
+         } else if segment.isFinal {
+             if partialJob?.key == job.key { partialJob = nil }
++            if partialWork?.key == job.key { partialWork?.task.cancel() }
+             finalJobs.append(job)
+         } else {
+             partialJob = job
++            partialQueuedAt = Date()
+         }
+         redraw()
+     }
+@@ -205,26 +281,37 @@ final class CaptionCoordinator: ObservableObject {
+     nonisolated private static func serveDirectly(_ owner: CaptionCoordinator) async {
+         while !Task.isCancelled {
+             guard let job = await owner.nextJob() else {
+-                try? await Task.sleep(for: .milliseconds(150))
++                try? await Task.sleep(for: .milliseconds(100))
+                 continue
+             }
+-            do {
++            let work = Task.detached { () -> String in
+                 let session = TranslationSession(
+                     installedSource: Locale.Language(identifier: job.source),
+                     target: Locale.Language(identifier: job.target))
+-                let response = try await session.translate(job.segment.text)
+-                await owner.complete(job, translated: response.targetText, error: nil)
++                return try await session.translate(job.segment.text).targetText
++            }
++            // A partial is cancelled as soon as its final text arrives.
++            if !job.segment.isFinal { await owner.track(work, for: job.key) }
++            do {
++                let translated = try await work.value
++                await owner.complete(job, translated: translated, error: nil)
+             } catch {
+-                await owner.complete(job, translated: "", error: error.localizedDescription)
++                let message = work.isCancelled ? nil : error.localizedDescription
++                await owner.complete(job, translated: "", error: message)
+             }
+         }
+     }
+ 
++    private func track(_ task: Task<String, Error>, for key: String) {
++        if finished.contains(key) { task.cancel() }
++        partialWork = (key, task)
++    }
++
+     nonisolated static func serve(_ session: TranslationSession, for owner: CaptionCoordinator) async {
+         nonisolated(unsafe) let session = session
+         while !Task.isCancelled {
+             guard let job = await owner.nextJob() else {
+-                try? await Task.sleep(for: .milliseconds(150))
++                try? await Task.sleep(for: .milliseconds(100))
+                 continue
+             }
+             do {
+@@ -238,22 +325,61 @@ final class CaptionCoordinator: ObservableObject {
+ 
+     private func nextJob() -> TranslationJob? {
+         if !finalJobs.isEmpty { return finalJobs.removeFirst() }
++        // Debounce: only the newest partial, after it has settled for a moment.
++        guard Date().timeIntervalSince(partialQueuedAt) >= 0.2 else { return nil }
+         defer { partialJob = nil }
+         return partialJob
+     }
+ 
+     private func complete(_ job: TranslationJob, translated: String, error: String?) {
++        // A partial that finishes after its final is stale.
++        if !job.segment.isFinal, finished.contains(job.key) { return }
+         if let error { notice = "Translation: \(error). Try Download Languages." }
+-        if !translated.isEmpty, let index = lines.lastIndex(where: { $0.id == job.key }) {
+-            lines[index].translation = translated
+-            redraw()
++        if !translated.isEmpty { show(translated, for: job.key) }
++        guard job.segment.isFinal else { return }
++
++        history.append(HistoryEntry(
++            session: historySession, key: job.key, start: job.segment.start, end: job.segment.end,
++            original: job.segment.text, translation: translated))
++        history = Array(history.suffix(2000))
++        HistoryStore.save(history)
++
++        if naturalPhrasing, !translated.isEmpty, job.source.hasPrefix("zh"), job.target.hasPrefix("en") {
++            pendingPolish = (job, translated)    // replaces any older request still waiting
++            polishNext()
+         }
+-        if job.segment.isFinal {
+-            history.append(HistoryEntry(
+-                session: historySession, start: job.segment.start, end: job.segment.end,
+-                original: job.segment.text, translation: translated))
+-            history = Array(history.suffix(2000))
+-            HistoryStore.save(history)
++    }
++
++    private func show(_ translated: String, for key: String) {
++        guard let index = lines.lastIndex(where: { $0.id == key }) else { return }
++        lines[index].translation = translated
++        redraw()
++    }
++
++    /// One rewrite at a time, off the caption path, so it can never build up a backlog.
++    private func polishNext() {
++        guard !polishing, let next = pendingPolish else { return }
++        pendingPolish = nil
++        polishing = true
++        Task {
++            let work = Task.detached {
++                await Polisher.polish(chinese: next.job.segment.text, draft: next.draft)
++            }
++            let timeout = Task {
++                try await Task.sleep(for: .seconds(6))
++                work.cancel()
++            }
++            let better = await work.value
++            timeout.cancel()
++            if let better, naturalPhrasing, !work.isCancelled {
++                show(better, for: next.job.key)
++                if let index = history.lastIndex(where: { $0.key == next.job.key }) {
++                    history[index].translation = better
++                    HistoryStore.save(history)
++                }
++            }
++            polishing = false
++            polishNext()
+         }
+     }
+ 
+@@ -264,6 +390,7 @@ final class CaptionCoordinator: ObservableObject {
+     private func languagesChanged() {
+         saveSettings()
+         partialJob = nil
++        pendingPolish = nil
+         let pending = finalJobs
+         finalJobs = []
+         for job in pending { complete(job, translated: "", error: nil) }
+@@ -276,11 +403,23 @@ final class CaptionCoordinator: ObservableObject {
+         defaults.set(sourceID, forKey: "source")
+         defaults.set(targetID, forKey: "target")
+         defaults.set(mode.rawValue, forKey: "mode")
++        defaults.set(model.rawValue, forKey: "model")
++        defaults.set(naturalPhrasing, forKey: "natural")
++    }
++
++    private var statusText: String {
++        switch modelPhase {
++        case .loading(let fraction?): return "Downloading model \(Int(fraction * 100))%"
++        case .loading: return "Preparing model…"
++        case .failed: return "Model failed to load"
++        case .ready: return isListening ? (hasPartial ? "Hearing…" : "Listening…") : "Paused"
++        }
+     }
+ 
+     private func redraw() {
+-        renderer.update(original: lines.last?.original ?? "",
+-                        translation: lines.last?.translation ?? "",
++        renderer.update(previous: lines.dropLast().last,
++                        current: lines.last,
++                        status: statusText,
+                         mode: mode)
+     }
+ 
+diff --git a/BiliSubs/ContentView.swift b/BiliSubs/ContentView.swift
+index 91f4aa4..a223f9d 100644
+--- a/BiliSubs/ContentView.swift
++++ b/BiliSubs/ContentView.swift
+@@ -74,7 +74,7 @@ struct ContentView: View {
+                     .frame(width: 10, height: 10)
+                 VStack(alignment: .leading) {
+                     Text("iPad Microphone").font(.headline)
+-                    Text(model.isListening ? "Listening" : "Paused")
++                    Text(statusLabel)
+                         .font(.caption)
+                         .foregroundStyle(.secondary)
+                 }
+@@ -94,7 +94,7 @@ struct ContentView: View {
+                 }
+                 Image(systemName: "arrow.right").foregroundStyle(.secondary)
+                 Picker("Translate to", selection: $model.targetID) {
+-                    ForEach(SpeechLanguage.all.filter { $0.id != "zh-TW" }) {
++                    ForEach(SpeechLanguage.all) {
+                         Text($0.name).tag($0.translationID)
+                     }
+                 }
+@@ -103,6 +103,20 @@ struct ContentView: View {
+                 ForEach(DisplayMode.allCases) { Text($0.rawValue).tag($0) }
+             }
+             .pickerStyle(.segmented)
++            HStack {
++                Picker("Speech model", selection: $model.model) {
++                    ForEach(WhisperModel.allCases) { Text($0.name).tag($0) }
++                }
++                Spacer()
++                Toggle("Natural phrasing", isOn: $model.naturalPhrasing)
++                    .fixedSize()
++                    .disabled(!Polisher.isAvailable)
++            }
++            if !Polisher.isAvailable {
++                Text("Natural phrasing needs Apple Intelligence (iPadOS 26 or later).")
++                    .font(.caption2).foregroundStyle(.secondary)
++            }
++            modelStatus
+             if let notice = model.notice {
+                 Text(notice).font(.footnote).foregroundStyle(.orange)
+             }
+@@ -110,6 +124,30 @@ struct ContentView: View {
+         .padding()
+     }
+ 
++    private var statusLabel: String {
++        if model.modelPhase != .ready { return "Loading speech model" }
++        if !model.isListening { return "Paused" }
++        return model.hasPartial ? "Hearing speech…" : "Listening"
++    }
++
++    @ViewBuilder private var modelStatus: some View {
++        switch model.modelPhase {
++        case .loading(let fraction?):
++            ProgressView(value: min(max(fraction, 0), 1)) {
++                Text("Downloading model \(Int(fraction * 100))%. Keep the app open.").font(.footnote)
++            }
++        case .loading:
++            ProgressView { Text("Preparing model. The first time can take several minutes.").font(.footnote) }
++        case .failed(let message):
++            HStack {
++                Text(message).font(.footnote).foregroundStyle(.orange)
++                Button("Retry") { model.loadModel() }
++            }
++        case .ready:
++            EmptyView()
++        }
++    }
++
+     private func downloadLanguages() {
+         if downloadConfiguration == nil {
+             downloadConfiguration = model.pairConfiguration
+@@ -128,7 +166,7 @@ struct ContentView: View {
+             ScrollView {
+                 LazyVStack(alignment: .leading, spacing: 24) {
+                     if model.lines.isEmpty {
+-                        Text(model.isListening ? "Start speaking…" : "Paused")
++                        Text(statusLabel)
+                             .font(.system(size: large))
+                             .foregroundStyle(.secondary)
+                     }
+diff --git a/BiliSubs/LiveRecognizer.swift b/BiliSubs/LiveRecognizer.swift
+deleted file mode 100644
+index 17793ad..0000000
+--- a/BiliSubs/LiveRecognizer.swift
++++ /dev/null
+@@ -1,169 +0,0 @@
+-@preconcurrency import AVFoundation
+-@preconcurrency import Speech
+-
+-enum RecognizerError: LocalizedError {
+-    case notAuthorized
+-    case unavailable(String)
+-
+-    var errorDescription: String? {
+-        switch self {
+-        case .notAuthorized:
+-            return "Allow Speech Recognition in Settings > BiliSubs."
+-        case .unavailable(let locale):
+-            return "On-device speech recognition is not available for \(locale). "
+-                + "Add that keyboard language and turn on Dictation in Settings."
+-        }
+-    }
+-}
+-
+-/// Continuous on-device recognition, cut into caption-sized segments.
+-/// All mutable state is confined to `queue`.
+-final class LiveRecognizer: @unchecked Sendable {
+-    private let queue = DispatchQueue(label: "com.bilisubs.recognizer")
+-    private let recognizer: SFSpeechRecognizer
+-    private let onSegment: @Sendable (CaptionSegment) -> Void
+-    private let onError: @Sendable (String) -> Void
+-
+-    private var request: SFSpeechAudioBufferRecognitionRequest?
+-    private var task: SFSpeechRecognitionTask?
+-    private var timer: DispatchSourceTimer?
+-    private var isRunning = false
+-    private var generation = 0
+-    private var segmentID = 0
+-    private var text = ""
+-    private var segmentStart = Date()
+-    private var lastChange = Date()
+-    private var failures = 0
+-
+-    init(localeID: String,
+-         onSegment: @escaping @Sendable (CaptionSegment) -> Void,
+-         onError: @escaping @Sendable (String) -> Void) throws {
+-        guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
+-            throw RecognizerError.notAuthorized
+-        }
+-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeID)),
+-              recognizer.supportsOnDeviceRecognition else {
+-            throw RecognizerError.unavailable(localeID)
+-        }
+-        let operations = OperationQueue()
+-        operations.maxConcurrentOperationCount = 1
+-        operations.underlyingQueue = queue
+-        recognizer.queue = operations
+-
+-        self.recognizer = recognizer
+-        self.onSegment = onSegment
+-        self.onError = onError
+-    }
+-
+-    func start() {
+-        queue.sync {
+-            isRunning = true
+-            startRequest()
+-
+-            let timer = DispatchSource.makeTimerSource(queue: queue)
+-            timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+-            timer.setEventHandler { [weak self] in self?.checkSegment() }
+-            timer.resume()
+-            self.timer = timer
+-        }
+-    }
+-
+-    func stop() {
+-        queue.sync {
+-            commit()
+-            isRunning = false
+-            timer?.cancel()
+-            timer = nil
+-            task?.cancel()
+-            task = nil
+-            request = nil
+-        }
+-    }
+-
+-    func append(_ buffer: AVAudioPCMBuffer) {
+-        queue.sync { request?.append(buffer) }
+-    }
+-
+-    private func startRequest() {
+-        generation += 1
+-        let current = generation
+-        let request = SFSpeechAudioBufferRecognitionRequest()
+-        request.requiresOnDeviceRecognition = true
+-        request.shouldReportPartialResults = true
+-        request.addsPunctuation = true
+-        self.request = request
+-        text = ""
+-        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+-            self?.handle(result, error, generation: current)
+-        }
+-    }
+-
+-    private func handle(_ result: SFSpeechRecognitionResult?, _ error: Error?, generation current: Int) {
+-        guard isRunning, current == generation else { return }
+-
+-        if let result {
+-            failures = 0
+-            let latest = result.bestTranscription.formattedString
+-            if !latest.isEmpty, latest != text {
+-                if text.isEmpty {
+-                    segmentID += 1
+-                    segmentStart = Date()
+-                }
+-                text = latest
+-                lastChange = Date()
+-                emit(isFinal: false)
+-            }
+-            // Metadata marks the end of an utterance; the transcript resets after it.
+-            if result.isFinal || result.speechRecognitionMetadata != nil {
+-                commit()
+-                restart(after: 0)
+-                return
+-            }
+-        }
+-
+-        if let error {
+-            failures += 1
+-            if failures == 10 { onError("Speech: \(error.localizedDescription)") }
+-            commit()
+-            restart(after: min(Double(failures) * 0.3, 3))
+-        }
+-    }
+-
+-    private func checkSegment() {
+-        guard !text.isEmpty else { return }
+-        let now = Date()
+-        if now.timeIntervalSince(lastChange) > 1.5
+-            || now.timeIntervalSince(segmentStart) > 15
+-            || text.count > 120 {
+-            commit()
+-            restart(after: 0)
+-        }
+-    }
+-
+-    private func commit() {
+-        guard !text.isEmpty else { return }
+-        emit(isFinal: true)
+-        text = ""
+-    }
+-
+-    private func emit(isFinal: Bool) {
+-        onSegment(CaptionSegment(id: segmentID, text: text, isFinal: isFinal,
+-                                 start: segmentStart, end: Date()))
+-    }
+-
+-    private func restart(after delay: TimeInterval) {
+-        generation += 1   // ignore callbacks from the old task
+-        let expected = generation
+-        task?.cancel()
+-        task = nil
+-        request = nil
+-        if delay == 0 {
+-            startRequest()
+-        } else {
+-            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+-                guard let self, self.isRunning, self.generation == expected else { return }
+-                self.startRequest()
+-            }
+-        }
+-    }
+-}
+diff --git a/BiliSubs/Models.swift b/BiliSubs/Models.swift
+index 08d2142..4e56dbd 100644
+--- a/BiliSubs/Models.swift
++++ b/BiliSubs/Models.swift
+@@ -1,13 +1,12 @@
+ import Foundation
+ 
+ struct SpeechLanguage: Identifiable, Sendable {
+-    let id: String            // SFSpeechRecognizer locale
++    let id: String            // its first two letters are the Whisper language code
+     let translationID: String // Translation framework language
+     let name: String
+ 
+     static let all: [SpeechLanguage] = [
+         .init(id: "zh-CN", translationID: "zh-Hans", name: "Chinese (Mandarin)"),
+-        .init(id: "zh-TW", translationID: "zh-Hant", name: "Chinese (Taiwan)"),
+         .init(id: "en-US", translationID: "en-US", name: "English"),
+         .init(id: "ja-JP", translationID: "ja", name: "Japanese"),
+         .init(id: "ko-KR", translationID: "ko", name: "Korean"),
+@@ -43,10 +42,17 @@ struct CaptionLine: Identifiable, Equatable, Sendable {
+ struct HistoryEntry: Codable, Identifiable, Sendable {
+     var id = UUID()
+     let session: String
++    var key: String? = nil    // optional so older history still loads
+     let start: Date
+     let end: Date
+     let original: String
+-    let translation: String
++    var translation: String
++}
++
++enum ModelPhase: Equatable, Sendable {
++    case loading(Double?)     // download fraction; nil while preparing
++    case ready
++    case failed(String)
+ }
+ 
+ struct TranslationJob: Sendable {
+diff --git a/BiliSubs/Polisher.swift b/BiliSubs/Polisher.swift
+new file mode 100644
+index 0000000..d37ddbf
+--- /dev/null
++++ b/BiliSubs/Polisher.swift
+@@ -0,0 +1,43 @@
++import Foundation
++#if canImport(FoundationModels)
++import FoundationModels
++#endif
++
++/// Optional rewrite of a draft translation with Apple's on-device model (iOS 26+).
++/// Every failure returns nil, so the draft stays on screen.
++enum Polisher {
++    static var isAvailable: Bool {
++        #if canImport(FoundationModels)
++        if #available(iOS 26.0, *) {
++            if case .available = SystemLanguageModel.default.availability { return true }
++        }
++        #endif
++        return false
++    }
++
++    static func polish(chinese: String, draft: String) async -> String? {
++        #if canImport(FoundationModels)
++        if #available(iOS 26.0, *), isAvailable {
++            // A new session each time, so the context never fills up.
++            let session = LanguageModelSession(instructions: """
++                You edit English subtitles translated from Chinese. Rewrite the draft as natural, \
++                conversational English with the same meaning. Do not add, explain or guess anything. \
++                If the draft already reads well, return it unchanged. Reply with the subtitle only.
++                """)
++            do {
++                let response = try await session.respond(
++                    to: "Chinese: \(chinese)\nDraft: \(draft)",
++                    options: GenerationOptions(temperature: 0.2))
++                let text = response.content
++                    .trimmingCharacters(in: .whitespacesAndNewlines)
++                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"“”"))
++                // A much longer answer means it added content or chatted.
++                return text.isEmpty || text.count > draft.count * 2 + 20 ? nil : text
++            } catch {
++                return nil
++            }
++        }
++        #endif
++        return nil
++    }
++}
+diff --git a/BiliSubs/SampleStore.swift b/BiliSubs/SampleStore.swift
+new file mode 100644
+index 0000000..b26ff24
+--- /dev/null
++++ b/BiliSubs/SampleStore.swift
+@@ -0,0 +1,92 @@
++import Foundation
++
++/// 16 kHz mono audio waiting to be transcribed, with a loudness value per 100 ms frame.
++/// Filled on the audio thread and drained by the transcriber, so speech that arrives
++/// while the model is busy is kept, not lost.
++final class SampleStore: @unchecked Sendable {
++    static let sampleRate = 16_000
++    static let frameSize = 1_600          // 100 ms
++
++    enum Step {
++        case wait
++        case partial([Float])
++        case line([Float], consumed: Int)
++    }
++
++    private let lock = NSLock()
++    private var samples: [Float] = []
++    private var voiced: [Bool] = []       // one per complete frame
++    private var levels: [Float] = []
++    private var noiseFloor: Float = 0.002
++
++    private let pauseFrames = 6           // 0.6 s of quiet ends a line
++    private let maxFrames = 100           // 10 s forces a cut (music never goes quiet)
++    private let capFrames = 1_200         // never hold more than 2 minutes
++
++    func append(_ new: [Float]) {
++        lock.lock(); defer { lock.unlock() }
++        samples.append(contentsOf: new)
++        while (voiced.count + 1) * Self.frameSize <= samples.count {
++            let start = voiced.count * Self.frameSize
++            var sum: Float = 0
++            for i in start..<(start + Self.frameSize) { sum += samples[i] * samples[i] }
++            let level = (sum / Float(Self.frameSize)).squareRoot()
++            // Falls immediately, rises slowly.
++            noiseFloor = max(0.0005, min(level, noiseFloor * 1.005))
++            voiced.append(level > min(max(noiseFloor * 2.5, 0.002), 0.02))
++            levels.append(level)
++        }
++        if voiced.count > capFrames { drop(frames: voiced.count - capFrames) }
++    }
++
++    func next() -> Step {
++        lock.lock(); defer { lock.unlock() }
++
++        guard let first = voiced.firstIndex(of: true) else {
++            // Only silence. Keep a little lead-in.
++            if voiced.count > 3 { drop(frames: voiced.count - 3) }
++            return .wait
++        }
++        if first > 3 { drop(frames: first - 3) }
++
++        var speech = 0
++        var quiet = 0
++        for index in 0..<min(voiced.count, maxFrames) {
++            if voiced[index] {
++                speech += 1
++                quiet = 0
++            } else if speech > 0 {
++                quiet += 1
++                if quiet == pauseFrames {
++                    let cut = index - pauseFrames / 2 + 1
++                    if speech < 2 {        // a click, not speech
++                        drop(frames: cut)
++                        return .wait
++                    }
++                    return .line(Array(samples[0..<cut * Self.frameSize]),
++                                  consumed: cut * Self.frameSize)
++                }
++            }
++        }
++
++        if voiced.count >= maxFrames {
++            // Cut at the quietest point of the last 3 seconds to avoid splitting a word.
++            let quietest = (maxFrames - 30..<maxFrames).min { levels[$0] < levels[$1] } ?? maxFrames - 1
++            let cut = (quietest + 1) * Self.frameSize
++            return .line(Array(samples[0..<cut]), consumed: cut)
++        }
++        return speech >= 2 ? .partial(samples) : .wait
++    }
++
++    func consume(_ count: Int) {
++        lock.lock(); defer { lock.unlock() }
++        drop(frames: count / Self.frameSize)
++    }
++
++    private func drop(frames: Int) {
++        let frames = min(frames, voiced.count)
++        samples.removeFirst(frames * Self.frameSize)
++        voiced.removeFirst(frames)
++        levels.removeFirst(frames)
++    }
++}
+diff --git a/BiliSubs/SpeechEngine.swift b/BiliSubs/SpeechEngine.swift
+new file mode 100644
+index 0000000..3a05417
+--- /dev/null
++++ b/BiliSubs/SpeechEngine.swift
+@@ -0,0 +1,178 @@
++import Foundation
++import WhisperKit
++
++enum WhisperModel: String, CaseIterable, Identifiable, Sendable {
++    case fast = "openai_whisper-small"
++    case balanced = "openai_whisper-large-v3-v20240930_turbo_632MB"
++    case accurate = "openai_whisper-large-v3-v20240930"
++
++    var id: String { rawValue }
++
++    var name: String {
++        switch self {
++        case .fast: return "Fast (small, ~0.5 GB)"
++        case .balanced: return "Balanced (turbo, ~0.6 GB)"
++        case .accurate: return "Accurate (turbo full, ~1.6 GB)"
++        }
++    }
++}
++
++/// A loaded WhisperKit model. Only one transcription loop uses it at a time.
++struct SpeechEngine: @unchecked Sendable {
++    private let kit: WhisperKit
++
++    /// Downloads on first use, then loads. `progress` is nil once the download is done.
++    static func load(_ model: WhisperModel,
++                     progress: @escaping @Sendable (Double?) -> Void) async throws -> SpeechEngine {
++        var base = URL.applicationSupportDirectory.appending(path: "WhisperModels", directoryHint: .isDirectory)
++        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
++        // Models can be downloaded again, so keep them out of backups.
++        var values = URLResourceValues()
++        values.isExcludedFromBackup = true
++        try? base.setResourceValues(values)
++
++        // The app container path can change between installs, so a relative path is saved.
++        let key = "modelPath.\(model.rawValue)"
++        var folder = UserDefaults.standard.string(forKey: key).map { base.appending(path: $0) }
++        if let saved = folder, !FileManager.default.fileExists(atPath: saved.path) { folder = nil }
++
++        if folder == nil {
++            progress(0)
++            let downloaded = try await WhisperKit.download(
++                variant: model.rawValue, downloadBase: base,
++                progressCallback: { progress($0.fractionCompleted) })
++            if let relative = downloaded.path.components(separatedBy: "/WhisperModels/").last {
++                UserDefaults.standard.set(relative, forKey: key)
++            }
++            folder = downloaded
++        }
++        progress(nil)
++        try Task.checkCancellation()
++
++        do {
++            // Default compute units avoid the GPU, which iOS blocks in the background (PiP).
++            let config = WhisperKitConfig(
++                modelFolder: folder!.path, tokenizerFolder: base,
++                verbose: false, prewarm: true, load: true, download: false)
++            return SpeechEngine(kit: try await WhisperKit(config))
++        } catch {
++            UserDefaults.standard.removeObject(forKey: key)   // verify the files next time
++            throw error
++        }
++    }
++
++    func transcribe(_ samples: [Float], language: String, isFinal: Bool) async throws -> String {
++        var options = DecodingOptions()
++        options.task = .transcribe
++        options.language = language
++        options.usePrefillPrompt = true
++        options.detectLanguage = false
++        options.skipSpecialTokens = true
++        options.withoutTimestamps = true
++        options.temperatureFallbackCount = isFinal ? 2 : 0
++        options.windowClipTime = 0       // otherwise very short clips are skipped
++
++        // .measurement mode has no automatic gain, so speaker audio arrives quiet.
++        let peak = samples.reduce(Float(0)) { max($0, abs($1)) }
++        let gain = peak > 0 ? min(0.9 / peak, 20) : 1
++        let results: [TranscriptionResult] = try await kit.transcribe(
++            audioArray: gain > 1 ? samples.map { $0 * gain } : samples,
++            decodeOptions: options)
++
++        var text = results.flatMap { $0.segments }
++            .filter { !($0.noSpeechProb > 0.6 && $0.avgLogprob < -1) }
++            .map { $0.text }
++            .joined()
++            .trimmingCharacters(in: .whitespacesAndNewlines)
++
++        // Whisper invents these over music or silence.
++        let invented = ["Amara.org", "请不吝点赞", "明镜与点点", "字幕志愿者"]
++        if invented.contains(where: text.contains) { return "" }
++        if let first = text.first, let last = text.last,
++           "([（【".contains(first), ")]）】".contains(last) { return "" }
++
++        if language == "zh" {
++            text = text.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? text
++        }
++        return text
++    }
++}
++
++/// Turns the audio in a SampleStore into partial and final caption segments.
++@MainActor
++final class StreamingTranscriber {
++    let store = SampleStore()
++    private var loop: Task<Void, Never>?
++
++    /// `after` is the previous loop: the model must not run two transcriptions at once.
++    func start(engine: SpeechEngine, language: String, after previous: Task<Void, Never>?,
++               onSegment: @escaping @MainActor (CaptionSegment) -> Void,
++               onError: @escaping @MainActor (String) -> Void) {
++        let store = store
++        loop = Task.detached(priority: .userInitiated) {
++            await previous?.value
++            var id = 1
++            var partial = ""
++            var start = Date()
++            var partialLength = 0
++
++            while !Task.isCancelled {
++                let audio: [Float]
++                let consumed: Int?
++                switch store.next() {
++                case .wait:
++                    try? await Task.sleep(for: .milliseconds(100))
++                    continue
++                case .partial(let samples):
++                    // Wait for at least 0.5 s of new audio.
++                    if samples.count - partialLength < SampleStore.sampleRate / 2 {
++                        try? await Task.sleep(for: .milliseconds(100))
++                        continue
++                    }
++                    audio = samples
++                    consumed = nil
++                case .line(let samples, let count):
++                    audio = samples
++                    consumed = count
++                }
++
++                if partial.isEmpty {
++                    start = Date().addingTimeInterval(-Double(audio.count) / Double(SampleStore.sampleRate))
++                }
++                var text = ""
++                do {
++                    text = try await engine.transcribe(audio, language: language, isFinal: consumed != nil)
++                } catch {
++                    if !Task.isCancelled { await onError("Speech: \(error.localizedDescription)") }
++                }
++                if Task.isCancelled { break }
++
++                if let consumed {
++                    // Never lose words already shown if the final pass comes back empty.
++                    let final = text.isEmpty ? partial : text
++                    if !final.isEmpty {
++                        await onSegment(CaptionSegment(id: id, text: final, isFinal: true,
++                                                       start: start, end: Date()))
++                        id += 1
++                    }
++                    store.consume(consumed)
++                    partial = ""
++                    partialLength = 0
++                } else {
++                    partialLength = audio.count
++                    if !text.isEmpty {
++                        partial = text
++                        await onSegment(CaptionSegment(id: id, text: text, isFinal: false,
++                                                       start: start, end: Date()))
++                    }
++                }
++            }
++        }
++    }
++
++    /// Returns the cancelled loop so the next one can wait for it.
++    func stop() -> Task<Void, Never>? {
++        loop?.cancel()
++        return loop
++    }
++}
+diff --git a/BiliSubs/VideoRenderer.swift b/BiliSubs/VideoRenderer.swift
+index c0c1cc5..a24bd17 100644
+--- a/BiliSubs/VideoRenderer.swift
++++ b/BiliSubs/VideoRenderer.swift
+@@ -11,8 +11,9 @@ final class CaptionRenderer {
+     private let size = CGSize(width: 1280, height: 400)
+     private var frame: CVPixelBuffer?
+     private var loop: Task<Void, Never>?
+-    private var original = ""
+-    private var translation = ""
++    private var previous: CaptionLine?
++    private var current: CaptionLine?
++    private var status = ""
+     private var mode = DisplayMode.bilingual
+ 
+     init() {
+@@ -31,9 +32,10 @@ final class CaptionRenderer {
+         }
+     }
+ 
+-    func update(original: String, translation: String, mode: DisplayMode) {
+-        self.original = original
+-        self.translation = translation
++    func update(previous: CaptionLine?, current: CaptionLine?, status: String, mode: DisplayMode) {
++        self.previous = previous
++        self.current = current
++        self.status = status
+         self.mode = mode
+         frame = draw()
+         enqueue()
+@@ -64,13 +66,23 @@ final class CaptionRenderer {
+         context.fill(CGRect(origin: .zero, size: size))
+ 
+         var lines: [(String, UIColor, CGFloat)] = []
+-        let source = String(original.suffix(80))
+-        let target = String(translation.suffix(160))
+-        if original.isEmpty {
+-            lines = [("Waiting for speech…", .lightGray, 52)]
++        if let current {
++            // The line before stays up, so a finished sentence can still be read.
++            if let previous {
++                let text = mode == .original || previous.translation.isEmpty
++                    ? previous.original : previous.translation
++                lines.append((String(text.suffix(140)), .gray, 36))
++            }
++            if mode != .translated {
++                lines.append((String(current.original.suffix(120)), .lightGray, mode == .original ? 64 : 40))
++            }
++            if mode != .original {
++                let text = current.translation.isEmpty ? "…" : current.translation
++                lines.append((String(text.suffix(260)), .white, 56))
++            }
++            lines.append((status, .darkGray, 26))
+         } else {
+-            if mode != .translated { lines.append((source, .lightGray, mode == .original ? 68 : 46)) }
+-            if mode != .original { lines.append((target.isEmpty ? "…" : target, .white, 60)) }
++            lines = [(status, .lightGray, 52)]
+         }
+ 
+         let width = size.width - 48
+diff --git a/README.md b/README.md
+index 2c94320..6f589be 100644
+--- a/README.md
++++ b/README.md
+@@ -1,7 +1,9 @@
+ # BiliSubs
+ 
+ Live transcription and translation from the iPad microphone. iOS / iPadOS 18+.
+-Everything runs on the device with Apple frameworks.
++Speech recognition is WhisperKit; translation is Apple's Translation framework, with
++optional rewriting by Apple's on-device FoundationModels (iPadOS 26+).
++Audio and text stay on the device. The internet is used to download models.
+ 
+ ## Layout
+     project.yml                    XcodeGen spec (single target)
+@@ -14,8 +16,8 @@ Download the BiliSubs-unsigned-ipa artifact and sign it with AltStore, SideStore
+ Sideloadly.
+ 
+ ## First run
+-1. Allow Speech Recognition and Microphone.
+-2. Add a keyboard for the spoken language and enable Dictation.
++1. Allow Microphone.
++2. Wait for the speech model to download and prepare (keep the app open).
+ 3. Tap the download button to get the translation languages.
+ 
+ ## Using it with another app
+diff --git a/project.yml b/project.yml
+index 40672ef..72c5c69 100644
+--- a/project.yml
++++ b/project.yml
+@@ -2,20 +2,26 @@ name: BiliSubs
+ options:
+   deploymentTarget:
+     iOS: "18.0"
++packages:
++  WhisperKit:
++    url: https://github.com/argmaxinc/WhisperKit
++    exactVersion: 1.2.0
+ targets:
+   BiliSubs:
+     type: application
+     platform: iOS
+     sources: [BiliSubs]
++    dependencies:
++      - package: WhisperKit
++        product: WhisperKit
+     info:
+       path: Generated/Info.plist
+       properties:
+         CFBundleDisplayName: BiliSubs
+-        CFBundleShortVersionString: "3.0"
+-        CFBundleVersion: "3"
++        CFBundleShortVersionString: "4.0"
++        CFBundleVersion: "4"
+         UILaunchScreen: {}
+         UIBackgroundModes: [audio]
+-        NSSpeechRecognitionUsageDescription: Turns speech into captions on this device.
+         NSMicrophoneUsageDescription: Listens to nearby speech to caption and translate it.
+         UISupportedInterfaceOrientations:
+           - UIInterfaceOrientationPortrait
+@@ -30,5 +36,5 @@ targets:
+       base:
+         PRODUCT_BUNDLE_IDENTIFIER: com.bigrat.bilisubs
+         TARGETED_DEVICE_FAMILY: "1,2"
+-        SWIFT_VERSION: "6.0"
++        SWIFT_VERSION: "5.0"
+     scheme: {}
+-- 
+2.43.0
+
